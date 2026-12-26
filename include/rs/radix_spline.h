@@ -84,13 +84,16 @@ class RadixSpline {
       return current;
     }
 
-    // Do binary search over narrowed range.
-    const auto lb = std::lower_bound(
-        spline_points_.begin() + begin, spline_points_.begin() + end, key,
-        [](const Coord<KeyType>& coord, const KeyType key) {
-          return coord.x < key;
-        });
-    return std::distance(spline_points_.begin(), lb);
+    // Do branchless binary search over narrowed range.
+    const Coord<KeyType>* base = spline_points_.data() + begin;
+    uint32_t len = end - begin;
+    while (len > 1) {
+      const uint32_t half = len >> 1;
+      base = (base[half].x < key) ? (base + half) : base;
+      len -= half;
+    }
+    return static_cast<size_t>((base - spline_points_.data()) +
+                               (base->x < key));
   }
 
   KeyType min_key_;

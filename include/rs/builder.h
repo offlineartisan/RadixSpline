@@ -24,7 +24,13 @@ class Builder {
         curr_num_distinct_keys_(0),
         prev_key_(min_key),
         prev_position_(0),
-        prev_prefix_(0) {
+        prev_prefix_(0),
+        last_{min_key, 0.0},
+        upper_limit_dx_(0.0),
+        upper_limit_dy_(0.0),
+        lower_limit_dx_(0.0),
+        lower_limit_dy_(0.0),
+        prev_point_{min_key, 0.0} {
     // Initialize radix table, needs to contain all prefixes up to the largest
     // key + 1.
     const uint32_t max_prefix = (max_key - min_key) >> num_shift_bits_;
@@ -87,28 +93,28 @@ class Builder {
   }
 
   void AddKeyToSpline(KeyType key, double position) {
-    spline_points_.push_back({key, position});
+    last_ = {key, position};
+    spline_points_.push_back(last_);
     PossiblyAddKeyToRadixTable(key);
   }
 
-  enum Orientation { Collinear, CW, CCW };
   static constexpr double precision = std::numeric_limits<double>::epsilon();
 
-  static Orientation ComputeOrientation(const double dx1, const double dy1,
-                                        const double dx2, const double dy2) {
-    const double expr = std::fma(dy1, dx2, -std::fma(dy2, dx1, 0));
-    if (expr > precision)
-      return Orientation::CW;
-    else if (expr < -precision)
-      return Orientation::CCW;
-    return Orientation::Collinear;
-  };
+  static double CrossProduct(const double dx1, const double dy1,
+                             const double dx2, const double dy2) {
+    return std::fma(dy1, dx2, -(dy2 * dx1));
+  }
 
   void SetUpperLimit(KeyType key, double position) {
-    upper_limit_ = {key, position};
+    assert(key >= last_.x);
+    assert(position >= last_.y);
+    upper_limit_dx_ = static_cast<double>(key - last_.x);
+    upper_limit_dy_ = position - last_.y;
   }
   void SetLowerLimit(KeyType key, double position) {
-    lower_limit_ = {key, position};
+    assert(key >= last_.x);
+    lower_limit_dx_ = static_cast<double>(key - last_.x);
+    lower_limit_dy_ = position - last_.y;
   }
   void RememberPreviousCDFPoint(KeyType key, double position) {
     prev_point_ = {key, position};
@@ -143,37 +149,26 @@ class Builder {
       return;
     }
 
-    // `B` in algorithm.
-    const Coord<KeyType>& last = spline_points_.back();
-
     // Compute current `upper_y` and `lower_y`.
     const double upper_y = position + max_error_;
     const double lower_y = (position < max_error_) ? 0 : position - max_error_;
 
-    // Compute differences.
-    assert(upper_limit_.x >= last.x);
-    assert(lower_limit_.x >= last.x);
-    assert(key >= last.x);
-    const double upper_limit_x_diff = upper_limit_.x - last.x;
-    const double lower_limit_x_diff = lower_limit_.x - last.x;
-    const double x_diff = key - last.x;
-
-    assert(upper_limit_.y >= last.y);
-    assert(position >= last.y);
-    const double upper_limit_y_diff = upper_limit_.y - last.y;
-    const double lower_limit_y_diff = lower_limit_.y - last.y;
-    const double y_diff = position - last.y;
+    // Compute differences against `last_` (== `spline_points_.back()`).
+    assert(key >= last_.x);
+    assert(position >= last_.y);
+    const double x_diff = static_cast<double>(key - last_.x);
+    const double y_diff = position - last_.y;
 
     // `prev_point_` is the previous point on the CDF and the next candidate to
-    // be added to the spline. Hence, it should be different from the `last`
+    // be added to the spline. Hence, it should be different from the `last_`
     // point on the spline.
-    assert(prev_point_.x != last.x);
+    assert(prev_point_.x != last_.x);
 
     // Do we cut the error corridor?
-    if ((ComputeOrientation(upper_limit_x_diff, upper_limit_y_diff, x_diff,
-                            y_diff) != Orientation::CW) ||
-        (ComputeOrientation(lower_limit_x_diff, lower_limit_y_diff, x_diff,
-                            y_diff) != Orientation::CCW)) {
+    if (!(CrossProduct(upper_limit_dx_, upper_limit_dy_, x_diff, y_diff) >
+          precision) ||
+        !(CrossProduct(lower_limit_dx_, lower_limit_dy_, x_diff, y_diff) <
+          -precision)) {
       // Add previous CDF point to spline.
       AddKeyToSpline(prev_point_.x, prev_point_.y);
 
@@ -181,17 +176,19 @@ class Builder {
       SetUpperLimit(key, upper_y);
       SetLowerLimit(key, lower_y);
     } else {
-      assert(upper_y >= last.y);
-      const double upper_y_diff = upper_y - last.y;
-      if (ComputeOrientation(upper_limit_x_diff, upper_limit_y_diff, x_diff,
-                             upper_y_diff) == Orientation::CW) {
-        SetUpperLimit(key, upper_y);
+      assert(upper_y >= last_.y);
+      const double upper_y_diff = upper_y - last_.y;
+      if (CrossProduct(upper_limit_dx_, upper_limit_dy_, x_diff, upper_y_diff) >
+          precision) {
+        upper_limit_dx_ = x_diff;
+        upper_limit_dy_ = upper_y_diff;
       }
 
-      const double lower_y_diff = lower_y - last.y;
-      if (ComputeOrientation(lower_limit_x_diff, lower_limit_y_diff, x_diff,
-                             lower_y_diff) == Orientation::CCW) {
-        SetLowerLimit(key, lower_y);
+      const double lower_y_diff = lower_y - last_.y;
+      if (CrossProduct(lower_limit_dx_, lower_limit_dy_, x_diff, lower_y_diff) <
+          -precision) {
+        lower_limit_dx_ = x_diff;
+        lower_limit_dy_ = lower_y_diff;
       }
     }
 
@@ -230,9 +227,12 @@ class Builder {
   size_t prev_position_;
   KeyType prev_prefix_;
 
-  // Current upper and lower limits on the error corridor of the spline.
-  Coord<KeyType> upper_limit_;
-  Coord<KeyType> lower_limit_;
+  // Current upper and lower limit deltas relative to `last_`.
+  Coord<KeyType> last_;
+  double upper_limit_dx_;
+  double upper_limit_dy_;
+  double lower_limit_dx_;
+  double lower_limit_dy_;
 
   // Previous CDF point.
   Coord<KeyType> prev_point_;
